@@ -359,15 +359,37 @@ function loadDay(d) {
   return dayCache.get(key);
 }
 
+// Cours quotidien du Brent ($/baril) via la fonction Netlify (relais : la source n'autorise pas le CORS).
+// Indisponible (hébergement sans fonctions, source en panne) -> le graphique s'affiche sans le Brent.
+const BRENT_URL = '/.netlify/functions/brent';
+let brentPromise = null;
+function loadBrent() {
+  brentPromise ||= fetch(BRENT_URL)
+    .then((r) => (r.ok ? r.json() : null))
+    .then((d) => (Array.isArray(d?.days) && d.days.length ? d.days : null))
+    .catch(() => null);
+  return brentPromise;
+}
+const isoDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+// Dernière clôture connue à cette date (pas de cotation le week-end : on garde celle du vendredi).
+function brentAt(days, date) {
+  const key = isoDay(date);
+  let v = null;
+  for (const d of days) { if (d.date <= key) v = d.v; else break; }
+  return v;
+}
+
 async function stationHistory(s, fuel) {
   const days = pastDays();
-  const results = await Promise.allSettled(days.map(loadDay));
+  const [results, brent] = await Promise.all([Promise.allSettled(days.map(loadDay)), loadBrent()]);
   const points = days.map((d, i) => {
     const r = results[i];
     const p = r.status === 'fulfilled' ? r.value.get(String(s.id))?.[fuel] : null;
     return { date: d, v: p ? p.v : null, missing: r.status !== 'fulfilled' };
   });
   points.push({ date: new Date(), v: s.prix, today: true });
+  if (brent) points.forEach((p) => { p.b = brentAt(brent, p.date); });
+  points.fuel = fuel; // pour la légende
   return points;
 }
 
@@ -377,10 +399,36 @@ function historyHtml(points) {
   const vals = points.filter((p) => p.v != null).map((p) => p.v);
   if (vals.length < 2) return '<p class="hist-msg">Pas assez de données sur 7 jours pour cette station.</p>';
   const min = Math.min(...vals), max = Math.max(...vals);
-  const W = 320, H = 120, padX = 24, padTop = 22, padBot = 26;
+  // Brent sur un axe secondaire (à droite), avec sa propre échelle.
+  const bKnown = points.map((p, i) => ({ v: p.b, i })).filter((p) => p.v != null);
+  const hasBrent = bKnown.length >= 2;
+  const W = 320, H = 120, padL = 24, padR = hasBrent ? 44 : 24, padTop = 22, padBot = 26;
   const span = max - min;
-  const x = (i) => padX + (i * (W - 2 * padX)) / (points.length - 1);
-  const y = (v) => (span ? padTop + ((max - v) * (H - padTop - padBot)) / span : (padTop + H - padBot) / 2);
+  const mid = (padTop + H - padBot) / 2;
+  const x = (i) => padL + (i * (W - padL - padR)) / (points.length - 1);
+  const y = (v) => (span ? padTop + ((max - v) * (H - padTop - padBot)) / span : mid);
+  let brentSvg = '', brentText = '';
+  if (hasBrent) {
+    const bVals = bKnown.map((p) => p.v);
+    const bMin = Math.min(...bVals), bMax = Math.max(...bVals), bSpan = bMax - bMin;
+    const by = (v) => (bSpan ? padTop + ((bMax - v) * (H - padTop - padBot)) / bSpan : mid);
+    const fmtB = (v) => v.toFixed(1).replace('.', ',');
+    const ax = W - padR + 10;
+    const bPath = bKnown.map((p, k) => `${k ? 'L' : 'M'}${x(p.i).toFixed(1)},${by(p.v).toFixed(1)}`).join(' ');
+    brentSvg = `
+      <path class="brent" d="${bPath}"/>
+      ${bKnown.map((p) => `<circle class="brent" cx="${x(p.i)}" cy="${by(p.v)}" r="2"/>`).join('')}
+      <line class="axis" x1="${ax}" y1="${padTop}" x2="${ax}" y2="${H - padBot}"/>
+      <text class="b" x="${ax + 3}" y="${by(bMax) + 3}">${fmtB(bMax)}</text>
+      ${bSpan ? `<text class="b" x="${ax + 3}" y="${by(bMin) + 3}">${fmtB(bMin)}</text>` : ''}
+      <text class="b" x="${ax + 3}" y="${padTop - 10}">$/bl</text>`;
+    const b0 = bKnown[0].v, b1 = bKnown[bKnown.length - 1].v, pct = ((b1 - b0) / b0) * 100;
+    const bTrend = Math.abs(pct) < 0.05 ? 'stable'
+      : `${pct > 0 ? '▲ +' : '▼ −'}${Math.abs(pct).toFixed(1).replace('.', ',')} %`;
+    brentText = `<p class="hist-msg legend"><span class="key price"></span>Prix ${esc(FUEL_LABELS[points.fuel] || '')} (€/L)
+      <span class="key brent"></span>Brent ($/baril) : ${fmtB(b0)} → ${fmtB(b1)}
+      <span class="${pct > 0.05 ? 'up' : pct < -0.05 ? 'down' : ''}">${bTrend}</span></p>`;
+  }
   const known = points.map((p, i) => ({ ...p, i })).filter((p) => p.v != null);
   const path = known.map((p, k) => `${k ? 'L' : 'M'}${x(p.i).toFixed(1)},${y(p.v).toFixed(1)}`).join(' ');
   const dots = known.map((p) => {
@@ -395,12 +443,12 @@ function historyHtml(points) {
   const trend = Math.abs(diff) < 0.0005 ? 'stable sur 7 jours'
     : `${diff > 0 ? '▲ +' : '▼ '}${fmtPrice(diff).replace('-', '−')} € sur 7 jours`;
   return `
-    <svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Évolution du prix sur 7 jours">
-      <path d="${path}"/>${dots}${days}
+    <svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Évolution du prix sur 7 jours${hasBrent ? ' et du cours du Brent' : ''}">
+      ${brentSvg}<path class="price" d="${path}"/>${dots}${days}
     </svg>
     <p class="hist-msg"><span class="${diff > 0.0005 ? 'up' : diff < -0.0005 ? 'down' : ''}">${trend}</span>
       · min ${fmtPrice(min)} · max ${fmtPrice(max)}
-      ${points.some((p) => p.missing) ? ' · certains jours indisponibles' : ''}</p>`;
+      ${points.some((p) => p.missing) ? ' · certains jours indisponibles' : ''}</p>${brentText}`;
 }
 
 async function toggleHistory(li) {
