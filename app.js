@@ -103,14 +103,15 @@ async function pool(tasks, n) {
   return out;
 }
 
-// Renseigne s.brand pour chaque station ; renvoie true si de nouvelles enseignes ont été trouvées.
+// Renseigne s.brand pour chaque station ; renvoie true si des enseignes ont été ajoutées (il faut redessiner).
 async function loadBrands(list, pos, radiusKm) {
   const cache = readBrandCache();
   const now = Date.now();
   const apply = () => list.forEach((s) => { const c = cache[s.id]; s.brand = c && c.b ? brandInfo(c.b) : null; });
   apply();
+  const fromCache = list.some((s) => s.brand); // la liste a été dessinée avant : à redessiner
   const missing = list.filter((s) => !(cache[s.id] && now - cache[s.id].t < BRAND_TTL));
-  if (!missing.length) return false;
+  if (!missing.length) return fromCache;
 
   const found = new Map();
   if (missing.length <= 8) {
@@ -124,7 +125,7 @@ async function loadBrands(list, pos, radiusKm) {
       brandApi(`/stations/around/${pos.lat},${pos.lon}?responseFields=Brand`, `station=${p * 20 + 1}-${p * 20 + 20}`)), 4);
     res.flat().forEach((r) => r && found.set(String(r.id), r.Brand?.name));
   }
-  if (!found.size) return false; // API indisponible : on réessaiera au prochain chargement
+  if (!found.size) return fromCache; // API indisponible : on réessaiera au prochain chargement
   for (const s of missing) cache[s.id] = { b: found.get(String(s.id)) || null, t: now };
   writeBrandCache(cache);
   apply();
